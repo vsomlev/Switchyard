@@ -25,7 +25,9 @@ VS Code, a terminal, an IDE, whatever you configure. Inspired by the Linux app
 
 ## Use
 
-Click the toolbar button → pick an app → it opens the current Finder folder there.
+Click the toolbar button → pick an app → it opens the current Finder folder there
+(or the selected items, if any). Keys: **1–9** pick directly, **← →** / type a name to
+highlight, **Return** opens, **Esc** cancels.
 Click the **gear** (or **⌥-click** the toolbar button) to open **Settings**, where you
 can add/remove/reorder apps, enable/disable them, or **Add installed…** to auto-detect
 supported apps.

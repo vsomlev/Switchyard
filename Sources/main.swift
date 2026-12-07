@@ -8,8 +8,10 @@ import UniformTypeIdentifiers
 /// `name`     – display name, also used to locate `<name>.app` for the icon.
 /// `bundleId` – optional; if set, the app is located by bundle identifier instead of by name.
 /// `command`  – optional shell template for full control (e.g. terminals). `{dir}` is
-///              replaced with a shell-quoted absolute path to the target folder.
-///              When absent, the folder is opened with the app directly (like `open -a`).
+///              replaced with the shell-quoted folder (or the selected folder, if exactly
+///              one is selected); `{files}` with the shell-quoted selected items (or every
+///              file in the folder, if nothing is selected).
+///              When absent, the selection (or the folder) is opened with the app directly.
 /// `enabled`  – when false, the entry stays in the list but is hidden from the picker.
 struct AppEntry: Codable {
     var name: String
@@ -143,16 +145,11 @@ enum SupportedApps {
         AppEntry(name: "Warp", bundleId: "dev.warp.Warp-Stable"),
 
         // Git clients
-        // GitHub Desktop opens a folder as a repository via a plain LaunchServices
-        // open (equivalent to `open -a "GitHub Desktop" <dir>`), so no command needed.
         AppEntry(name: "GitHub Desktop", bundleId: "com.github.GitHubClient"),
 
         // Utilities
-        // Open every file in the folder together in Preview — one grouped window,
-        // exactly like multi-selecting the files in Finder and pressing Open. `find`
-        // passes them all to a single `open` call, skipping subfolders and dotfiles.
-        AppEntry(name: "Preview (all files)", bundleId: "com.apple.Preview",
-                 command: "find {dir} -maxdepth 1 -type f ! -name '.*' -exec open -a Preview {} +"),
+        AppEntry(name: "Preview", bundleId: "com.apple.Preview",
+                 command: "open -a Preview {files}"),
     ]
 }
 
@@ -183,42 +180,77 @@ enum AppLocator {
 
 // MARK: - Finding the current Finder folder
 
-enum FinderTarget {
-    /// POSIX path of the folder shown in the frontmost Finder window,
-    /// falling back to the home folder.
-    static func currentFolder() -> String {
+struct FinderTarget {
+    let folder: String
+    let selection: [String]
+
+    static func current() -> FinderTarget {
         let source = """
         tell application "Finder"
+            set out to {POSIX path of (path to home folder)}
             try
                 if (count of Finder windows) > 0 then
-                    return POSIX path of (target of front Finder window as alias)
-                else
-                    return POSIX path of (path to home folder)
+                    set out to {POSIX path of (target of front Finder window as alias)}
+                    repeat with f in (selection as alias list)
+                        set end of out to POSIX path of f
+                    end repeat
                 end if
-            on error
-                return POSIX path of (path to home folder)
             end try
+            return out
         end tell
         """
         var error: NSDictionary?
-        if let script = NSAppleScript(source: source),
-           let result = script.executeAndReturnError(&error).stringValue {
-            return result
+        if let result = NSAppleScript(source: source)?.executeAndReturnError(&error) {
+            let paths = (0..<result.numberOfItems).compactMap { result.atIndex($0 + 1)?.stringValue }
+            if let folder = paths.first {
+                return FinderTarget(folder: folder, selection: Array(paths.dropFirst()))
+            }
         }
         if let error { NSLog("Switchyard: AppleScript error \(error)") }
-        return FileManager.default.homeDirectoryForCurrentUser.path
+        return FinderTarget(folder: FileManager.default.homeDirectoryForCurrentUser.path, selection: [])
+    }
+
+    var directory: String {
+        var isDir: ObjCBool = false
+        if selection.count == 1,
+           FileManager.default.fileExists(atPath: selection[0], isDirectory: &isDir), isDir.boolValue {
+            return selection[0]
+        }
+        return folder
+    }
+
+    var items: [String] { selection.isEmpty ? [folder] : selection }
+
+    var files: [String] {
+        if !selection.isEmpty { return selection }
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: URL(fileURLWithPath: folder, isDirectory: true),
+            includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? []
+        return contents
+            .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+            .map(\.path)
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var displayName: String {
+        switch selection.count {
+        case 0: return (folder as NSString).lastPathComponent
+        case 1: return (selection[0] as NSString).lastPathComponent
+        default: return "\(selection.count) items"
+        }
     }
 }
 
 // MARK: - Launching
 
 enum Launcher {
-    static func open(folder: String, with entry: AppEntry, appURL: URL?) {
-        let folderURL = URL(fileURLWithPath: folder, isDirectory: true)
-
+    static func open(_ target: FinderTarget, with entry: AppEntry, appURL: URL?) {
         if let template = entry.command, !template.isEmpty {
-            let quoted = "'" + folder.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            let command = template.replacingOccurrences(of: "{dir}", with: quoted)
+            var command = template.replacingOccurrences(of: "{dir}", with: quote(target.directory))
+            if command.contains("{files}") {
+                command = command.replacingOccurrences(
+                    of: "{files}", with: target.files.map(quote).joined(separator: " "))
+            }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = ["-c", command]
@@ -234,30 +266,36 @@ enum Launcher {
             NSLog("Switchyard: could not locate app '\(entry.name)'")
             return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.open([folderURL], withApplicationAt: appURL, configuration: config)
+        let urls = target.items.map { URL(fileURLWithPath: $0) }
+        NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    private static func quote(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
 
 // MARK: - Picker UI
 
 final class PickerPanel: NSPanel {
+    var onKeyDown: ((NSEvent) -> Bool)?
+
     override var canBecomeKey: Bool { true }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // Escape
-            NSApp.terminate(nil)
-            return
-        }
+        if onKeyDown?(event) == true { return }
         super.keyDown(with: event)
     }
 }
 
 final class AppController: NSObject, NSApplicationDelegate {
     private var panel: PickerPanel!
-    private var folder: String = ""
+    private var target = FinderTarget(folder: "", selection: [])
     private var entries: [(entry: AppEntry, url: URL?)] = []
-    private var buttons: [NSButton] = []
+    private var tiles: [NSView] = []
+    private var highlighted = 0
+    private var typed = ""
+    private var lastTypedAt: TimeInterval = 0
 
     private var configuredApps: [AppEntry] = []
     private var settingsController: SettingsWindowController?
@@ -280,7 +318,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
 
-        folder = FinderTarget.currentFolder()
+        target = FinderTarget.current()
 
         // Only show enabled apps that are actually installed (or use a custom command).
         entries = config.apps.compactMap { entry in
@@ -319,6 +357,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.delegate = self
+        panel.onKeyDown = { [weak self] in self?.handleKey($0) ?? false }
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
 
@@ -329,7 +368,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         panel.contentView = root
 
         // Folder label (inset on the right so it never sits under the gear)
-        let label = NSTextField(labelWithString: "Open “\((folder as NSString).lastPathComponent)” in…")
+        let label = NSTextField(labelWithString: "Open “\(target.displayName)” in…")
         label.font = .systemFont(ofSize: 12, weight: .medium)
         label.textColor = .secondaryLabelColor
         label.alignment = .center
@@ -347,6 +386,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         gear.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")
         gear.contentTintColor = .secondaryLabelColor
         gear.toolTip = "Settings"
+        gear.refusesFirstResponder = true
         gear.target = self
         gear.action = #selector(openSettingsFromPicker)
         root.addSubview(gear)
@@ -357,7 +397,17 @@ final class AppController: NSObject, NSApplicationDelegate {
             let tile = makeTile(for: item, index: index)
             tile.frame = NSRect(x: x, y: padding, width: tileSize, height: tileSize)
             root.addSubview(tile)
+            tiles.append(tile)
+
+            if index < 9 {
+                let badge = NSTextField(labelWithString: "\(index + 1)")
+                badge.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+                badge.textColor = .tertiaryLabelColor
+                badge.frame = NSRect(x: x + 6, y: padding + tileSize - 16, width: 12, height: 14)
+                root.addSubview(badge)
+            }
         }
+        updateHighlight()
 
         centerNearMouse(size: NSSize(width: contentWidth, height: contentHeight))
     }
@@ -368,10 +418,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         button.isBordered = false
         button.title = ""
         button.imagePosition = .imageOnly
+        button.refusesFirstResponder = true
         button.target = self
         button.action = #selector(pick(_:))
         button.tag = index
-        button.toolTip = item.entry.name
+        button.toolTip = index < 9 ? "\(item.entry.name) (\(index + 1))" : item.entry.name
 
         let icon: NSImage
         if let url = item.url {
@@ -381,7 +432,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         icon.size = NSSize(width: iconSize, height: iconSize)
         button.image = icon
-        buttons.append(button)
 
         let name = NSTextField(labelWithString: item.entry.name)
         name.font = .systemFont(ofSize: 11)
@@ -395,11 +445,62 @@ final class AppController: NSObject, NSApplicationDelegate {
         stack.alignment = .centerX
         stack.spacing = 4
         stack.frame = NSRect(x: 0, y: 0, width: tileSize, height: tileSize)
+        stack.wantsLayer = true
+        stack.layer?.cornerRadius = 10
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: iconSize).isActive = true
         button.heightAnchor.constraint(equalToConstant: iconSize).isActive = true
         name.widthAnchor.constraint(equalToConstant: tileSize).isActive = true
         return stack
+    }
+
+    private func updateHighlight() {
+        for (index, tile) in tiles.enumerated() {
+            tile.layer?.backgroundColor = index == highlighted
+                ? NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor
+                : nil
+        }
+    }
+
+    private func handleKey(_ event: NSEvent) -> Bool {
+        switch event.keyCode {
+        case 53:
+            NSApp.terminate(nil)
+            return true
+        case 36, 76:
+            launch(highlighted)
+            return true
+        case 123:
+            highlight(highlighted - 1)
+            return true
+        case 124:
+            highlight(highlighted + 1)
+            return true
+        default:
+            break
+        }
+        guard event.modifierFlags.intersection([.command, .control]).isEmpty,
+              let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else {
+            return false
+        }
+        if let digit = Int(chars), (1...min(9, entries.count)).contains(digit) {
+            launch(digit - 1)
+            return true
+        }
+        if event.timestamp - lastTypedAt > 1 { typed = "" }
+        lastTypedAt = event.timestamp
+        typed += chars
+        let names = entries.map { $0.entry.name.lowercased() }
+        if let match = names.firstIndex(where: { $0.hasPrefix(typed) })
+            ?? names.firstIndex(where: { $0.contains(typed) }) {
+            highlight(match)
+        }
+        return true
+    }
+
+    private func highlight(_ index: Int) {
+        highlighted = min(max(index, 0), entries.count - 1)
+        updateHighlight()
     }
 
     private func centerNearMouse(size: NSSize) {
@@ -417,8 +518,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func pick(_ sender: NSButton) {
-        let item = entries[sender.tag]
-        Launcher.open(folder: folder, with: item.entry, appURL: item.url)
+        launch(sender.tag)
+    }
+
+    private func launch(_ index: Int) {
+        let item = entries[index]
+        Launcher.open(target, with: item.entry, appURL: item.url)
         NSApp.terminate(nil)
     }
 
@@ -556,12 +661,13 @@ final class SettingsWindowController: NSWindowController {
         commandField.placeholderString = "leave blank to just open the folder"
 
         let help = NSTextField(wrappingLabelWithString:
-            "Command overrides the default open. Use {dir} for the folder path " +
-            "(shell-quoted automatically). Example:\n" +
-            "open -na Ghostty --args --working-directory={dir}")
+            "Command overrides the default open. Placeholders (shell-quoted automatically):\n" +
+            "{dir} – the folder, or the selected folder\n" +
+            "{files} – the selected items, or every file in the folder\n" +
+            "Example: open -na Ghostty --args --working-directory={dir}")
         help.font = .systemFont(ofSize: 10)
         help.textColor = .tertiaryLabelColor
-        help.frame = NSRect(x: formX, y: 150, width: formW, height: 56)
+        help.frame = NSRect(x: formX, y: 136, width: formW, height: 70)
         content.addSubview(help)
 
         // Done.
