@@ -146,6 +146,13 @@ enum SupportedApps {
         // GitHub Desktop opens a folder as a repository via a plain LaunchServices
         // open (equivalent to `open -a "GitHub Desktop" <dir>`), so no command needed.
         AppEntry(name: "GitHub Desktop", bundleId: "com.github.GitHubClient"),
+
+        // Utilities
+        // Open every file in the folder together in Preview — one grouped window,
+        // exactly like multi-selecting the files in Finder and pressing Open. `find`
+        // passes them all to a single `open` call, skipping subfolders and dotfiles.
+        AppEntry(name: "Preview (all files)", bundleId: "com.apple.Preview",
+                 command: "find {dir} -maxdepth 1 -type f ! -name '.*' -exec open -a Preview {} +"),
     ]
 }
 
