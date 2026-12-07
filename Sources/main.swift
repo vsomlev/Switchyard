@@ -40,6 +40,20 @@ struct AppEntry: Codable {
 
 struct Config: Codable {
     var apps: [AppEntry]
+    var sortByRecent: Bool
+
+    init(apps: [AppEntry], sortByRecent: Bool = true) {
+        self.apps = apps
+        self.sortByRecent = sortByRecent
+    }
+
+    enum CodingKeys: String, CodingKey { case apps, sortByRecent }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        apps = try c.decode([AppEntry].self, forKey: .apps)
+        sortByRecent = try c.decodeIfPresent(Bool.self, forKey: .sortByRecent) ?? true
+    }
 }
 
 enum ConfigStore {
@@ -275,6 +289,47 @@ enum Launcher {
     }
 }
 
+struct PickerAction {
+    let title: String
+    let key: String
+    let run: (FinderTarget) -> Void
+
+    static let builtIn = [
+        PickerAction(title: "Copy Path", key: "c") { target in
+            let paths = target.items.map { URL(fileURLWithPath: $0).path }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+        },
+        PickerAction(title: "Open in Terminal", key: "t") { target in
+            guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
+            else { return }
+            NSWorkspace.shared.open([URL(fileURLWithPath: target.directory, isDirectory: true)],
+                                    withApplicationAt: terminal,
+                                    configuration: NSWorkspace.OpenConfiguration())
+        },
+    ]
+}
+
+enum RecentUse {
+    private static let key = "lastUsed"
+
+    static func record(_ entry: AppEntry) {
+        var stamps = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+        stamps[entry.name] = Date().timeIntervalSince1970
+        UserDefaults.standard.set(stamps, forKey: key)
+    }
+
+    static func sorted(_ entries: [AppEntry]) -> [AppEntry] {
+        let stamps = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+        return entries.enumerated()
+            .sorted { a, b in
+                let ta = stamps[a.element.name] ?? 0, tb = stamps[b.element.name] ?? 0
+                return ta != tb ? ta > tb : a.offset < b.offset
+            }
+            .map(\.element)
+    }
+}
+
 // MARK: - Picker UI
 
 final class PickerPanel: NSPanel {
@@ -288,16 +343,50 @@ final class PickerPanel: NSPanel {
     }
 }
 
+final class ActionRow: NSView {
+    private let onClick: () -> Void
+
+    init(title: String, key: String, width: CGFloat, height: CGFloat, onClick: @escaping () -> Void) {
+        self.onClick = onClick
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 13)
+        label.frame = NSRect(x: 10, y: (height - 17) / 2, width: width - 50, height: 17)
+        addSubview(label)
+
+        let shortcut = NSTextField(labelWithString: key.uppercased())
+        shortcut.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        shortcut.textColor = .tertiaryLabelColor
+        shortcut.alignment = .right
+        shortcut.frame = NSRect(x: width - 40, y: (height - 15) / 2, width: 30, height: 15)
+        addSubview(shortcut)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not supported") }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick() }
+    }
+}
+
 final class AppController: NSObject, NSApplicationDelegate {
-    private var panel: PickerPanel!
+    private var panel: PickerPanel?
     private var target = FinderTarget(folder: "", selection: [])
     private var entries: [(entry: AppEntry, url: URL?)] = []
+    private let actions = PickerAction.builtIn
     private var tiles: [NSView] = []
+    private var rows: [NSView] = []
     private var highlighted = 0
+    private var lastTile = 0
     private var typed = ""
     private var lastTypedAt: TimeInterval = 0
 
-    private var configuredApps: [AppEntry] = []
+    private let config = ConfigStore.load()
+    private var launched = false
+    private var serviceTarget: FinderTarget?
     private var settingsController: SettingsWindowController?
     private var showingSettings = false
 
@@ -305,11 +394,11 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let iconSize: CGFloat = 56
     private let padding: CGFloat = 16
     private let spacing: CGFloat = 8
+    private let rowHeight: CGFloat = 26
+    private let minWidth: CGFloat = 260
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Load config first so the defaults file is written even if Finder access is denied.
-        let config = ConfigStore.load()
-        configuredApps = config.apps
+        launched = true
 
         // Hold ⌥ Option while clicking the toolbar button (or pass --settings) to
         // jump straight to Settings.
@@ -318,11 +407,48 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
 
-        target = FinderTarget.current()
+        showPicker(for: serviceTarget ?? FinderTarget.current())
+    }
 
-        // Only show enabled apps that are actually installed (or use a custom command).
-        entries = config.apps.compactMap { entry in
-            guard entry.enabled else { return nil }
+    @objc func openInSwitchyard(_ pboard: NSPasteboard, userData: String?,
+                                error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        let urls = pboard.readObjects(forClasses: [NSURL.self],
+                                      options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard let first = urls.first, !showingSettings else { return }
+        let target: FinderTarget
+        if urls.count == 1, first.hasDirectoryPath {
+            target = FinderTarget(folder: first.path, selection: [])
+        } else {
+            target = FinderTarget(folder: first.deletingLastPathComponent().path, selection: urls.map(\.path))
+        }
+        guard launched else {
+            serviceTarget = target
+            return
+        }
+        replacePicker(with: target)
+    }
+
+    @objc func openFinderWindowInSwitchyard(_ pboard: NSPasteboard, userData: String?,
+                                            error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        guard launched, !showingSettings else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.replacePicker(with: FinderTarget.current())
+        }
+    }
+
+    private func replacePicker(with target: FinderTarget) {
+        panel?.delegate = nil
+        panel?.orderOut(nil)
+        showPicker(for: target)
+    }
+
+    private func showPicker(for target: FinderTarget) {
+        self.target = target
+        let enabled = config.apps.filter(\.enabled)
+        let ordered = config.sortByRecent ? RecentUse.sorted(enabled) : enabled
+
+        // Only show apps that are actually installed (or use a custom command).
+        entries = ordered.compactMap { entry in
             let url = AppLocator.url(for: entry)
             if url == nil && (entry.command?.isEmpty ?? true) { return nil }
             return (entry, url)
@@ -335,18 +461,26 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
 
-        buildPanel()
+        let panel = buildPanel()
+        self.panel = panel
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
     }
 
-    private func buildPanel() {
-        let count = entries.count
-        let contentWidth = padding * 2 + CGFloat(count) * tileSize + CGFloat(count - 1) * spacing
-        let titleHeight: CGFloat = 34
-        let contentHeight = padding * 2 + tileSize + titleHeight
+    private func buildPanel() -> PickerPanel {
+        tiles = []
+        rows = []
+        highlighted = 0
+        lastTile = 0
 
-        panel = PickerPanel(
+        let count = entries.count
+        let gridWidth = CGFloat(count) * tileSize + CGFloat(count - 1) * spacing
+        let contentWidth = max(padding * 2 + gridWidth, minWidth)
+        let titleHeight: CGFloat = 34
+        let actionsHeight = CGFloat(actions.count) * rowHeight + spacing
+        let contentHeight = padding * 2 + tileSize + titleHeight + actionsHeight
+
+        let panel = PickerPanel(
             contentRect: NSRect(x: 0, y: 0, width: contentWidth, height: contentHeight),
             styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered, defer: false)
@@ -392,10 +526,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         root.addSubview(gear)
 
         // App tiles
+        let gridX = (contentWidth - gridWidth) / 2
+        let gridY = padding + actionsHeight
         for (index, item) in entries.enumerated() {
-            let x = padding + CGFloat(index) * (tileSize + spacing)
+            let x = gridX + CGFloat(index) * (tileSize + spacing)
             let tile = makeTile(for: item, index: index)
-            tile.frame = NSRect(x: x, y: padding, width: tileSize, height: tileSize)
+            tile.frame = NSRect(x: x, y: gridY, width: tileSize, height: tileSize)
             root.addSubview(tile)
             tiles.append(tile)
 
@@ -403,13 +539,24 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let badge = NSTextField(labelWithString: "\(index + 1)")
                 badge.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
                 badge.textColor = .tertiaryLabelColor
-                badge.frame = NSRect(x: x + 6, y: padding + tileSize - 16, width: 12, height: 14)
+                badge.frame = NSRect(x: x + 6, y: gridY + tileSize - 16, width: 12, height: 14)
                 root.addSubview(badge)
             }
         }
+
+        for (index, action) in actions.enumerated() {
+            let row = ActionRow(title: action.title, key: action.key,
+                                width: contentWidth - padding * 2, height: rowHeight) { [weak self] in
+                self?.run(action)
+            }
+            row.setFrameOrigin(NSPoint(x: padding, y: padding + CGFloat(actions.count - 1 - index) * rowHeight))
+            root.addSubview(row)
+            rows.append(row)
+        }
         updateHighlight()
 
-        centerNearMouse(size: NSSize(width: contentWidth, height: contentHeight))
+        centerNearMouse(panel, size: NSSize(width: contentWidth, height: contentHeight))
+        return panel
     }
 
     private func makeTile(for item: (entry: AppEntry, url: URL?), index: Int) -> NSView {
@@ -455,26 +602,33 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func updateHighlight() {
-        for (index, tile) in tiles.enumerated() {
-            tile.layer?.backgroundColor = index == highlighted
+        for (index, view) in (tiles + rows).enumerated() {
+            view.layer?.backgroundColor = index == highlighted
                 ? NSColor.controlAccentColor.withAlphaComponent(0.25).cgColor
                 : nil
         }
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
+        let onTile = highlighted < tiles.count
         switch event.keyCode {
         case 53:
             NSApp.terminate(nil)
             return true
         case 36, 76:
-            launch(highlighted)
+            activate(highlighted)
             return true
         case 123:
-            highlight(highlighted - 1)
+            if onTile { highlight(max(highlighted - 1, 0)) }
             return true
         case 124:
-            highlight(highlighted + 1)
+            if onTile { highlight(min(highlighted + 1, tiles.count - 1)) }
+            return true
+        case 125:
+            highlight(onTile ? tiles.count : min(highlighted + 1, tiles.count + rows.count - 1))
+            return true
+        case 126:
+            if !onTile { highlight(highlighted == tiles.count ? lastTile : highlighted - 1) }
             return true
         default:
             break
@@ -485,6 +639,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         if let digit = Int(chars), (1...min(9, entries.count)).contains(digit) {
             launch(digit - 1)
+            return true
+        }
+        if let action = actions.first(where: { $0.key == chars }) {
+            run(action)
             return true
         }
         if event.timestamp - lastTypedAt > 1 { typed = "" }
@@ -499,11 +657,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func highlight(_ index: Int) {
-        highlighted = min(max(index, 0), entries.count - 1)
+        highlighted = index
+        if index < tiles.count { lastTile = index }
         updateHighlight()
     }
 
-    private func centerNearMouse(size: NSSize) {
+    private func centerNearMouse(_ panel: NSPanel, size: NSSize) {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
             ?? NSScreen.main
@@ -521,9 +680,23 @@ final class AppController: NSObject, NSApplicationDelegate {
         launch(sender.tag)
     }
 
+    private func activate(_ index: Int) {
+        if index < tiles.count {
+            launch(index)
+        } else {
+            run(actions[index - tiles.count])
+        }
+    }
+
     private func launch(_ index: Int) {
         let item = entries[index]
+        RecentUse.record(item.entry)
         Launcher.open(target, with: item.entry, appURL: item.url)
+        NSApp.terminate(nil)
+    }
+
+    private func run(_ action: PickerAction) {
+        action.run(target)
         NSApp.terminate(nil)
     }
 
@@ -539,8 +712,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         // Promote to a regular app so Settings behaves like a normal, focusable window.
         NSApp.setActivationPolicy(.regular)
 
-        let controller = SettingsWindowController(apps: configuredApps) { updated in
-            ConfigStore.write(Config(apps: updated))
+        let controller = SettingsWindowController(config: config) { updated in
+            ConfigStore.write(updated)
             NSApp.terminate(nil)
         }
         settingsController = controller
@@ -562,7 +735,8 @@ extension AppController: NSWindowDelegate {
 
 final class SettingsWindowController: NSWindowController {
     private var apps: [AppEntry]
-    private let onClose: ([AppEntry]) -> Void
+    private var sortByRecent: Bool
+    private let onClose: (Config) -> Void
 
     private var tableView: NSTableView!
     private var nameField: NSTextField!
@@ -572,8 +746,9 @@ final class SettingsWindowController: NSWindowController {
     private var upButton: NSButton!
     private var downButton: NSButton!
 
-    init(apps: [AppEntry], onClose: @escaping ([AppEntry]) -> Void) {
-        self.apps = apps
+    init(config: Config, onClose: @escaping (Config) -> Void) {
+        self.apps = config.apps
+        self.sortByRecent = config.sortByRecent
         self.onClose = onClose
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
@@ -670,6 +845,12 @@ final class SettingsWindowController: NSWindowController {
         help.frame = NSRect(x: formX, y: 136, width: formW, height: 70)
         content.addSubview(help)
 
+        let recent = NSButton(checkboxWithTitle: "Order the picker by recent use",
+                              target: self, action: #selector(toggleSortByRecent(_:)))
+        recent.state = sortByRecent ? .on : .off
+        recent.frame = NSRect(x: formX, y: 100, width: formW, height: 20)
+        content.addSubview(recent)
+
         // Done.
         let done = NSButton(title: "Done", target: self, action: #selector(done))
         done.bezelStyle = .rounded
@@ -754,6 +935,10 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func fieldChanged(_ sender: Any?) { commit() }
 
+    @objc private func toggleSortByRecent(_ sender: NSButton) {
+        sortByRecent = sender.state == .on
+    }
+
     @objc private func addApp() {
         commit()
         // Add a blank entry and let the user type/paste or use Browse…
@@ -821,7 +1006,7 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func revealConfig() {
         commit()
-        ConfigStore.write(Config(apps: apps))   // ensure the file exists to reveal
+        ConfigStore.write(Config(apps: apps, sortByRecent: sortByRecent))   // ensure the file exists to reveal
         NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.fileURL])
     }
 
@@ -898,7 +1083,7 @@ final class SettingsWindowController: NSWindowController {
 extension SettingsWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         commit()
-        onClose(apps)
+        onClose(Config(apps: apps, sortByRecent: sortByRecent))
     }
 }
 
@@ -975,4 +1160,5 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let controller = AppController()
 app.delegate = controller
+app.servicesProvider = controller
 app.run()
