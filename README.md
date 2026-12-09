@@ -28,7 +28,8 @@ VS Code, a terminal, an IDE, whatever you configure. Inspired by the Linux app
 Click the toolbar button → pick an app → it opens the current Finder folder there
 (or the selected items, if any). Keys: **1–9** pick directly, **← →** / type a name to
 highlight, **Return** opens, **Esc** cancels. Below the apps: **Copy Path** (**C**) and
-**Open in Terminal** (**T**). Apps are ordered by recent use (toggle in Settings).
+**Open in Terminal** (**T**). Apps are ordered by how often you pick them (toggle in Settings); pinned
+apps always come first.
 
 Also available from Finder's right-click menu → **Services → Open in Switchyard…**
 (assign it a shortcut in System Settings → Keyboard → Keyboard Shortcuts → Services).

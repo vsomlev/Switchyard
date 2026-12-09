@@ -13,20 +13,24 @@ import UniformTypeIdentifiers
 ///              file in the folder, if nothing is selected).
 ///              When absent, the selection (or the folder) is opened with the app directly.
 /// `enabled`  – when false, the entry stays in the list but is hidden from the picker.
+/// `pinned`   – when true, the entry always appears at the start of the picker.
 struct AppEntry: Codable {
     var name: String
     var bundleId: String?
     var command: String?
     var enabled: Bool
+    var pinned: Bool
 
-    init(name: String, bundleId: String? = nil, command: String? = nil, enabled: Bool = true) {
+    init(name: String, bundleId: String? = nil, command: String? = nil,
+         enabled: Bool = true, pinned: Bool = false) {
         self.name = name
         self.bundleId = bundleId
         self.command = command
         self.enabled = enabled
+        self.pinned = pinned
     }
 
-    enum CodingKeys: String, CodingKey { case name, bundleId, command, enabled }
+    enum CodingKeys: String, CodingKey { case name, bundleId, command, enabled, pinned }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -35,24 +39,25 @@ struct AppEntry: Codable {
         command = try c.decodeIfPresent(String.self, forKey: .command)
         // Missing in older configs → treated as enabled.
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
     }
 }
 
 struct Config: Codable {
     var apps: [AppEntry]
-    var sortByRecent: Bool
+    var sortByFrequency: Bool
 
-    init(apps: [AppEntry], sortByRecent: Bool = true) {
+    init(apps: [AppEntry], sortByFrequency: Bool = true) {
         self.apps = apps
-        self.sortByRecent = sortByRecent
+        self.sortByFrequency = sortByFrequency
     }
 
-    enum CodingKeys: String, CodingKey { case apps, sortByRecent }
+    enum CodingKeys: String, CodingKey { case apps, sortByFrequency }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         apps = try c.decode([AppEntry].self, forKey: .apps)
-        sortByRecent = try c.decodeIfPresent(Bool.self, forKey: .sortByRecent) ?? true
+        sortByFrequency = try c.decodeIfPresent(Bool.self, forKey: .sortByFrequency) ?? true
     }
 }
 
@@ -310,21 +315,22 @@ struct PickerAction {
     ]
 }
 
-enum RecentUse {
-    private static let key = "lastUsed"
+enum Usage {
+    private static let key = "useCount"
 
     static func record(_ entry: AppEntry) {
-        var stamps = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
-        stamps[entry.name] = Date().timeIntervalSince1970
-        UserDefaults.standard.set(stamps, forKey: key)
+        var counts = UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:]
+        counts[entry.name, default: 0] += 1
+        UserDefaults.standard.set(counts, forKey: key)
     }
 
-    static func sorted(_ entries: [AppEntry]) -> [AppEntry] {
-        let stamps = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+    static func ordered(_ entries: [AppEntry], byFrequency: Bool) -> [AppEntry] {
+        let counts = byFrequency ? UserDefaults.standard.dictionary(forKey: key) as? [String: Int] ?? [:] : [:]
         return entries.enumerated()
             .sorted { a, b in
-                let ta = stamps[a.element.name] ?? 0, tb = stamps[b.element.name] ?? 0
-                return ta != tb ? ta > tb : a.offset < b.offset
+                if a.element.pinned != b.element.pinned { return a.element.pinned }
+                let ca = counts[a.element.name] ?? 0, cb = counts[b.element.name] ?? 0
+                return ca != cb ? ca > cb : a.offset < b.offset
             }
             .map(\.element)
     }
@@ -445,7 +451,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func showPicker(for target: FinderTarget) {
         self.target = target
         let enabled = config.apps.filter(\.enabled)
-        let ordered = config.sortByRecent ? RecentUse.sorted(enabled) : enabled
+        let ordered = Usage.ordered(enabled, byFrequency: config.sortByFrequency)
 
         // Only show apps that are actually installed (or use a custom command).
         entries = ordered.compactMap { entry in
@@ -690,7 +696,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func launch(_ index: Int) {
         let item = entries[index]
-        RecentUse.record(item.entry)
+        Usage.record(item.entry)
         Launcher.open(target, with: item.entry, appURL: item.url)
         NSApp.terminate(nil)
     }
@@ -735,7 +741,7 @@ extension AppController: NSWindowDelegate {
 
 final class SettingsWindowController: NSWindowController {
     private var apps: [AppEntry]
-    private var sortByRecent: Bool
+    private var sortByFrequency: Bool
     private let onClose: (Config) -> Void
 
     private var tableView: NSTableView!
@@ -748,7 +754,7 @@ final class SettingsWindowController: NSWindowController {
 
     init(config: Config, onClose: @escaping (Config) -> Void) {
         self.apps = config.apps
-        self.sortByRecent = config.sortByRecent
+        self.sortByFrequency = config.sortByFrequency
         self.onClose = onClose
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 620, height: 400),
@@ -845,12 +851,6 @@ final class SettingsWindowController: NSWindowController {
         help.frame = NSRect(x: formX, y: 136, width: formW, height: 70)
         content.addSubview(help)
 
-        let recent = NSButton(checkboxWithTitle: "Order the picker by recent use",
-                              target: self, action: #selector(toggleSortByRecent(_:)))
-        recent.state = sortByRecent ? .on : .off
-        recent.frame = NSRect(x: formX, y: 100, width: formW, height: 20)
-        content.addSubview(recent)
-
         // Done.
         let done = NSButton(title: "Done", target: self, action: #selector(done))
         done.bezelStyle = .rounded
@@ -862,6 +862,12 @@ final class SettingsWindowController: NSWindowController {
         reveal.bezelStyle = .rounded
         reveal.frame = NSRect(x: 20, y: 18, width: 160, height: 30)
         content.addSubview(reveal)
+
+        let frequency = NSButton(checkboxWithTitle: "Order apps by how often they're used",
+                                 target: self, action: #selector(toggleSortByFrequency(_:)))
+        frequency.state = sortByFrequency ? .on : .off
+        frequency.frame = NSRect(x: 196, y: 24, width: 300, height: 20)
+        content.addSubview(frequency)
     }
 
     private func squareButton(_ symbol: String, action: Selector) -> NSButton {
@@ -935,8 +941,8 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func fieldChanged(_ sender: Any?) { commit() }
 
-    @objc private func toggleSortByRecent(_ sender: NSButton) {
-        sortByRecent = sender.state == .on
+    @objc private func toggleSortByFrequency(_ sender: NSButton) {
+        sortByFrequency = sender.state == .on
     }
 
     @objc private func addApp() {
@@ -1006,7 +1012,7 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func revealConfig() {
         commit()
-        ConfigStore.write(Config(apps: apps, sortByRecent: sortByRecent))   // ensure the file exists to reveal
+        ConfigStore.write(Config(apps: apps, sortByFrequency: sortByFrequency))   // ensure the file exists to reveal
         NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.fileURL])
     }
 
@@ -1083,7 +1089,7 @@ final class SettingsWindowController: NSWindowController {
 extension SettingsWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         commit()
-        onClose(Config(apps: apps, sortByRecent: sortByRecent))
+        onClose(Config(apps: apps, sortByFrequency: sortByFrequency))
     }
 }
 
@@ -1111,6 +1117,12 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
         }
         cell.imageView?.image = icon
         cell.imageView?.alphaValue = entry.enabled ? 1.0 : 0.4
+        cell.pin.state = entry.pinned ? .on : .off
+        cell.pin.contentTintColor = entry.pinned ? .controlAccentColor : .tertiaryLabelColor
+        cell.pin.target = self
+        cell.pin.action = #selector(togglePinned(_:))
+        cell.pin.toolTip = entry.pinned ? "Pinned — always first in the picker"
+                                        : "Pin to always show first in the picker"
         return cell
     }
 
@@ -1123,11 +1135,20 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
         tableView.reloadData(forRowIndexes: IndexSet(integer: row),
                              columnIndexes: IndexSet(integer: 0))
     }
+
+    @objc private func togglePinned(_ sender: NSButton) {
+        let row = tableView.row(for: sender)
+        guard row >= 0 && row < apps.count else { return }
+        apps[row].pinned = (sender.state == .on)
+        tableView.reloadData(forRowIndexes: IndexSet(integer: row),
+                             columnIndexes: IndexSet(integer: 0))
+    }
 }
 
-/// Table row: enable/disable checkbox + app icon + name.
+/// Table row: enable/disable checkbox + app icon + name + pin toggle.
 final class AppCellView: NSTableCellView {
     let checkbox = NSButton()
+    let pin = NSButton()
 
     init() {
         super.init(frame: .zero)
@@ -1138,13 +1159,21 @@ final class AppCellView: NSTableCellView {
 
         let image = NSImageView(frame: NSRect(x: 28, y: 5, width: 20, height: 20))
         let text = NSTextField(labelWithString: "")
-        text.frame = NSRect(x: 54, y: 6, width: 168, height: 18)
+        text.frame = NSRect(x: 54, y: 6, width: 144, height: 18)
         text.font = .systemFont(ofSize: 12)
         text.lineBreakMode = .byTruncatingTail
         imageView = image
         textField = text
         addSubview(image)
         addSubview(text)
+
+        pin.setButtonType(.toggle)
+        pin.isBordered = false
+        pin.imagePosition = .imageOnly
+        pin.image = NSImage(systemSymbolName: "pin", accessibilityDescription: "Pin")
+        pin.alternateImage = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "Pinned")
+        pin.frame = NSRect(x: 204, y: 6, width: 20, height: 18)
+        addSubview(pin)
     }
 
     required init?(coder: NSCoder) { fatalError("not supported") }
