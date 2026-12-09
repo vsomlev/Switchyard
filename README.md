@@ -9,11 +9,11 @@ VS Code, a terminal, an IDE, whatever you configure. Inspired by the Linux app
 [Junction](https://github.com/sonnyp/Junction).
 
 <p align="center">
-  <img src="docs/picker.png" width="720" alt="Switchyard picker">
+  <img src="docs/picker.png" width="790" alt="Switchyard picker">
 </p>
 
 <p align="center">
-  <img src="docs/settings.png" width="620" alt="Switchyard Settings window">
+  <img src="docs/settings.png" width="700" alt="Switchyard Settings window">
 </p>
 
 ## Install
